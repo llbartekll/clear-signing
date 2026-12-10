@@ -4,11 +4,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use clear_signing::eip712::TypedData;
 use clear_signing::merge::merge_descriptors;
-use clear_signing::resolver::{ResolvedDescriptor, StaticSource};
 use clear_signing::types::context::DescriptorContext;
 use clear_signing::types::descriptor::Descriptor;
 use clear_signing::TransactionContext;
-use clear_signing::{format_calldata, format_typed_data, resolve_descriptors_for_tx};
+use clear_signing::resolver::{resolve_descriptors_for_typed_data, ResolvedDescriptor, StaticSource};
+use clear_signing::{
+    format_calldata, format_typed_data, resolve_descriptors_for_tx, ResolvedDescriptorResolution,
+};
 
 use crate::compare::{case_error, compare, CaseResult};
 use crate::provider::StubDataProvider;
@@ -63,6 +65,9 @@ pub async fn run_file(
             // registry subtree omits it. Nested callees still resolve from the registry.
             for dep in descriptor.context.deployments() {
                 source.add_calldata(dep.chain_id, &dep.address, descriptor.clone());
+                // The same for EIP-712 cases: the outer typed descriptor comes from
+                // the test file, and nested calldata callees from the registry.
+                source.add_typed(dep.chain_id, &dep.address, descriptor.clone());
             }
             Some(source)
         }
@@ -86,7 +91,9 @@ pub async fn run_file(
                 )
                 .await
             }
-            TestCase::Eip712(c) => run_eip712(c, &descriptor, &provider).await,
+            TestCase::Eip712(c) => {
+                run_eip712(c, &descriptor, &provider, registry_source.as_ref()).await
+            }
         };
         results.push(result);
     }
@@ -316,6 +323,7 @@ async fn run_eip712(
     case: &crate::schema::Eip712Case,
     descriptor: &Descriptor,
     provider: &StubDataProvider,
+    registry_source: Option<&StaticSource>,
 ) -> CaseResult {
     let typed: TypedData = match serde_json::from_value(case.data.clone()) {
         Ok(t) => t,
@@ -329,11 +337,25 @@ async fn run_eip712(
         .clone()
         .unwrap_or_else(|| "0x0000000000000000000000000000000000000000".to_string());
 
-    let descriptors = vec![ResolvedDescriptor {
-        descriptor: descriptor.clone(),
-        chain_id,
-        address: verifying,
-    }];
+    let single = || {
+        vec![ResolvedDescriptor {
+            descriptor: descriptor.clone(),
+            chain_id,
+            address: verifying.clone(),
+        }]
+    };
+
+    // With `--registry`, resolve nested calldata callees (`calleePath`) against the
+    // whole registry tree, as calldata cases do. Without it, the descriptor under
+    // test is the only one, as before.
+    let descriptors = match registry_source {
+        Some(source) => match resolve_descriptors_for_typed_data(&typed, source, None).await {
+            Ok(ResolvedDescriptorResolution::Found(found)) => found,
+            Ok(ResolvedDescriptorResolution::NotFound) => single(),
+            Err(e) => return case_error(&case.description, format!("resolve descriptors: {e}")),
+        },
+        None => single(),
+    };
 
     match format_typed_data(&descriptors, &typed, provider).await {
         Ok(outcome) => compare(&case.description, &case.expected, &outcome),
