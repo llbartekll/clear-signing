@@ -8360,3 +8360,108 @@ async fn test_map_references_resolve_constant_params_parity() {
         }
     }
 }
+
+/// A `tokenTicker` whose token cannot be resolved falls back to the address,
+/// EIP-55 checksummed like `addressName`, also when the address is the last 20
+/// bytes of a `bytes32` word. Calldata and EIP-712 agree. In calldata, a full
+/// `bytes32` value that is not an address (a Solana mint, for example) stays raw.
+#[tokio::test]
+async fn test_token_ticker_unknown_token_falls_back_to_checksummed_address_parity() {
+    let token = "0x62b7f5a5be488ea58f660c5aff465647213bc6e9";
+    let checksummed = "0x62b7f5A5Be488ea58f660C5aff465647213Bc6e9";
+    let mint = "0xc6fa7af3bedbad3a3d65f36aabc97431b1bbe4c2d2f6e0e47ca60203452f5d61";
+    let fields = r#"[
+        { "path": "tokenOut.[-20:]", "label": "Token", "format": "tokenTicker",
+          "params": { "chainIdPath": "dstChainId" } },
+        { "path": "mint", "label": "Mint", "format": "tokenTicker",
+          "params": { "chainIdPath": "dstChainId" } }
+    ]"#;
+
+    let calldata_descriptor = Descriptor::from_json(&format!(
+        r#"{{
+            "context": {{ "contract": {{ "deployments": [{{"chainId": 1, "address": "0xabc"}}] }} }},
+            "metadata": {{ "owner": "test", "enums": {{}}, "constants": {{}}, "maps": {{}} }},
+            "display": {{ "definitions": {{}}, "formats": {{
+                "order(bytes32 tokenOut,bytes32 mint,uint256 dstChainId)": {{ "intent": "Order", "fields": {fields} }}
+            }} }}
+        }}"#
+    ))
+    .unwrap();
+    let mut mint_word = [0u8; 32];
+    mint_word.copy_from_slice(&hex::decode(&mint[2..]).unwrap());
+    let calldata = build_calldata(
+        "order(bytes32,bytes32,uint256)",
+        &[addr_word(token), mint_word, uint_word(4153)],
+    );
+    let tx = TransactionContext {
+        chain_id: 1,
+        to: "0xabc",
+        calldata: &calldata,
+        value: None,
+        from: None,
+        implementation_address: None,
+    };
+
+    let typed_descriptor = Descriptor::from_json(&format!(
+        r#"{{
+            "context": {{ "eip712": {{ "deployments": [{{"chainId": 1, "address": "0xabc"}}] }} }},
+            "metadata": {{ "owner": "test", "enums": {{}}, "constants": {{}}, "maps": {{}} }},
+            "display": {{ "definitions": {{}}, "formats": {{
+                "Order(bytes32 tokenOut,bytes32 mint,uint256 dstChainId)": {{ "intent": "Order", "fields": {fields} }}
+            }} }}
+        }}"#
+    ))
+    .unwrap();
+    let typed_data: TypedData = serde_json::from_value(serde_json::json!({
+        "types": {
+            "EIP712Domain": [],
+            "Order": [
+                { "name": "tokenOut", "type": "bytes32" },
+                { "name": "mint", "type": "bytes32" },
+                { "name": "dstChainId", "type": "uint256" }
+            ]
+        },
+        "primaryType": "Order",
+        "domain": { "chainId": 1, "verifyingContract": "0xabc" },
+        "message": {
+            "tokenOut": format!("0x{}", hex::encode(addr_word(token))),
+            "mint": mint,
+            "dstChainId": "4153"
+        }
+    }))
+    .unwrap();
+
+    let calldata_result = format_calldata(
+        &wrap_rd(calldata_descriptor, 1, "0xabc"),
+        &tx,
+        &EmptyDataProvider,
+    )
+    .await
+    .unwrap();
+    let typed_result = format_typed_data(
+        &wrap_rd(typed_descriptor, 1, "0xabc"),
+        &typed_data,
+        &EmptyDataProvider,
+    )
+    .await
+    .unwrap();
+
+    // A full `bytes32` that is not an address stays raw in calldata.
+    let calldata_items = semantic_item_snapshot(&calldata_result.entries);
+    assert_eq!(calldata_items[1], ("Mint".to_string(), mint.to_string()));
+
+    for (kind, result) in [("calldata", &calldata_result), ("typed", &typed_result)] {
+        let items = semantic_item_snapshot(&result.entries);
+        assert_eq!(
+            items[0],
+            ("Token".to_string(), checksummed.to_string()),
+            "{kind}"
+        );
+        let codes: Vec<&str> = result
+            .diagnostics()
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert!(codes.contains(&"token_ticker_not_found"), "{codes:?}");
+    }
+}
