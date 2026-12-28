@@ -18,7 +18,7 @@ use crate::render_shared::{
     format_duration_seconds, format_timestamp, format_token_amount_output, format_unit_biguint,
     format_with_decimals, is_excluded_path, lookup_map_entry, native_token_meta,
     resolve_interpolation_field_spec, resolve_metadata_constant_str, resolve_param_maps,
-    unknown_token_chain_warning,
+    timestamp_out_of_range_warning, unknown_token_chain_warning,
 };
 use crate::resolver::ResolvedDescriptor;
 use crate::types::descriptor::Descriptor;
@@ -1765,7 +1765,8 @@ async fn format_value(
         }
         FieldFormat::Amount => format_amount(ctx, val),
         FieldFormat::Date => {
-            format_date(ctx, val, params.and_then(|p| p.encoding.as_deref())).await
+            let encoding = params.and_then(|p| p.encoding.as_deref());
+            format_date(ctx, val, encoding, warnings).await
         }
         FieldFormat::Enum => format_enum(ctx, val, params),
         FieldFormat::Address => Ok(format_address(val)),
@@ -2422,6 +2423,7 @@ async fn format_date(
     ctx: &RenderContext<'_>,
     val: &ArgumentValue,
     encoding: Option<&str>,
+    warnings: &mut RenderDiagnostics,
 ) -> Result<String, Error> {
     match val {
         ArgumentValue::Uint(bytes) => {
@@ -2434,9 +2436,11 @@ async fn format_date(
                     .await;
             }
 
-            let timestamp = i64::try_from(&n)
-                .map_err(|_| Error::Render(format!("timestamp {} does not fit into i64", n)))?;
-            format_timestamp(timestamp)
+            let date = i64::try_from(&n).ok().and_then(format_timestamp);
+            Ok(date.unwrap_or_else(|| {
+                warnings.push(timestamp_out_of_range_warning());
+                format_raw(val)
+            }))
         }
         _ => Ok(format_raw(val)),
     }

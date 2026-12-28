@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint};
 use serde::{Deserialize, Serialize};
 use tiny_keccak::{Hasher, Keccak};
 
@@ -28,7 +28,8 @@ use crate::render_shared::{
     format_duration_seconds, format_timestamp, format_token_amount_output, format_unit_biguint,
     format_with_decimals, is_excluded_path, lookup_map_entry, native_token_meta,
     parse_unsigned_biguint_from_typed_value, resolve_interpolation_field_spec,
-    resolve_metadata_constant_str, resolve_param_maps, unknown_token_chain_warning,
+    resolve_metadata_constant_str, resolve_param_maps, timestamp_out_of_range_warning,
+    unknown_token_chain_warning,
 };
 use crate::resolver::ResolvedDescriptor;
 use crate::types::descriptor::Descriptor;
@@ -1415,15 +1416,14 @@ fn parse_typed_u64_value(val: &serde_json::Value, format_name: &str) -> Result<u
         .map_err(|_| Error::Render(format!("{format_name} field does not fit into u64")))
 }
 
-fn parse_typed_i64_value(val: &serde_json::Value, format_name: &str) -> Result<i64, Error> {
+/// Read an integer. `None` when it does not fit into `i64`.
+fn parse_typed_i64_value(val: &serde_json::Value, format_name: &str) -> Result<Option<i64>, Error> {
     match val {
         serde_json::Value::Number(n) => {
             if let Some(value) = n.as_i64() {
-                Ok(value)
-            } else if let Some(value) = n.as_u64() {
-                i64::try_from(value).map_err(|_| {
-                    Error::Render(format!("{format_name} field does not fit into i64"))
-                })
+                Ok(Some(value))
+            } else if n.is_u64() {
+                Ok(None)
             } else {
                 Err(Error::Render(format!(
                     "{format_name} field must be an integer"
@@ -1432,26 +1432,19 @@ fn parse_typed_i64_value(val: &serde_json::Value, format_name: &str) -> Result<i
         }
         serde_json::Value::String(s) => {
             let trimmed = s.trim();
-            if let Ok(value) = trimmed.parse::<i64>() {
-                Ok(value)
-            } else if let Some(hex_str) = trimmed
+            if let Some(hex_str) = trimmed
                 .strip_prefix("0x")
                 .or_else(|| trimmed.strip_prefix("0X"))
             {
                 let bytes = hex::decode(hex_str).map_err(|_| {
                     Error::Render(format!("{format_name} field must be an integer"))
                 })?;
-                let value = BigUint::from_bytes_be(&bytes);
-                i64::try_from(&value).map_err(|_| {
-                    Error::Render(format!("{format_name} field does not fit into i64"))
-                })
+                Ok(i64::try_from(&BigUint::from_bytes_be(&bytes)).ok())
             } else {
-                let value = trimmed.parse::<BigUint>().map_err(|_| {
+                let value = trimmed.parse::<BigInt>().map_err(|_| {
                     Error::Render(format!("{format_name} field must be an integer"))
                 })?;
-                i64::try_from(&value).map_err(|_| {
-                    Error::Render(format!("{format_name} field does not fit into i64"))
-                })
+                Ok(i64::try_from(&value).ok())
             }
         }
         _ => Err(Error::Render(format!(
@@ -2008,8 +2001,11 @@ async fn format_typed_value(
                 let block_number = parse_typed_u64_value(val, "date")?;
                 format_blockheight_timestamp(data_provider, chain_id, block_number).await
             } else {
-                let ts = parse_typed_i64_value(val, "date")?;
-                format_timestamp(ts)
+                let date = parse_typed_i64_value(val, "date")?.and_then(format_timestamp);
+                Ok(date.unwrap_or_else(|| {
+                    warnings.push(timestamp_out_of_range_warning());
+                    coerce_typed_numeric_string(val).unwrap_or_else(|| json_value_to_string(val))
+                }))
             }
         }
         FieldFormat::Enum => {
@@ -2457,6 +2453,17 @@ mod tests {
         assert_eq!(json_value_to_string(&serde_json::json!("hello")), "hello");
         assert_eq!(json_value_to_string(&serde_json::json!(42)), "42");
         assert_eq!(json_value_to_string(&serde_json::json!(true)), "true");
+    }
+
+    #[test]
+    fn test_parse_typed_i64_value_out_of_range() {
+        for (value, expected) in [
+            (serde_json::json!("-1"), Some(-1)),
+            (serde_json::json!(u64::MAX), None),
+            (serde_json::json!("0xffffffffffffffff"), None),
+        ] {
+            assert_eq!(parse_typed_i64_value(&value, "date").unwrap(), expected);
+        }
     }
 
     #[tokio::test]
