@@ -26,6 +26,15 @@ pub enum TestCase {
 #[serde(deny_unknown_fields)]
 pub struct CalldataCase {
     pub description: String,
+    /// Stable case identifier of the ERC-7730 spec test suite. Not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Spec section and sentence that require the behaviour. Not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<serde_json::Value>,
+    /// Decoded form of `rawTx`, for readers of the file. Not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<serde_json::Value>,
     #[serde(rename = "rawTx")]
     pub raw_tx: String,
     #[serde(default, rename = "txHash", skip_serializing_if = "Option::is_none")]
@@ -47,6 +56,12 @@ pub struct CalldataCase {
 #[serde(deny_unknown_fields)]
 pub struct Eip712Case {
     pub description: String,
+    /// Stable case identifier of the ERC-7730 spec test suite. Not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Spec section and sentence that require the behaviour. Not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<serde_json::Value>,
     pub data: serde_json::Value,
     pub expected: Expected,
     #[serde(
@@ -179,5 +194,48 @@ impl TestCase {
             TestCase::Calldata(c) => c.data_provider.as_ref(),
             TestCase::Eip712(c) => c.data_provider.as_ref(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_spec_test_suite_keys() {
+        let case: TestCase = serde_json::from_str(
+            r#"{
+                "id": "formats/raw/uint",
+                "description": "d",
+                "spec": { "section": "Field formats", "quote": "q" },
+                "call": { "chainId": 1, "to": "0x00", "function": "f()", "args": [] },
+                "rawTx": "0x",
+                "expected": { "intent": "i", "fields": [] }
+            }"#,
+        )
+        .expect("calldata case with suite keys");
+        assert!(
+            matches!(case, TestCase::Calldata(c) if c.id.as_deref() == Some("formats/raw/uint"))
+        );
+
+        let case: TestCase = serde_json::from_str(
+            r#"{
+                "id": "context/eip712/match",
+                "description": "d",
+                "spec": { "section": "Context section", "quote": "q" },
+                "data": {},
+                "expected": { "intent": "i", "fields": [] }
+            }"#,
+        )
+        .expect("EIP-712 case with suite keys");
+        assert!(matches!(case, TestCase::Eip712(_)));
+    }
+
+    #[test]
+    fn still_rejects_unknown_keys() {
+        let r: Result<TestCase, _> = serde_json::from_str(
+            r#"{ "description": "d", "rawTx": "0x", "rawtx": "0x", "expected": { "intent": "i", "fields": [] } }"#,
+        );
+        assert!(r.is_err());
     }
 }
