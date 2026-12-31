@@ -48,6 +48,14 @@ pub(crate) fn unknown_token_chain_warning(kind: RenderDiagnosticKind) -> FormatD
     )
 }
 
+/// Diagnostic for a timestamp outside the range of a date: its value renders raw.
+pub(crate) fn timestamp_out_of_range_warning() -> FormatDiagnostic {
+    render_warning(
+        RenderDiagnosticKind::TimestampOutOfRange,
+        "timestamp is outside the range of a date",
+    )
+}
+
 /// Resolve a `$.metadata.constants.xxx` reference to its string value, or return the input as-is.
 pub(crate) fn resolve_metadata_constant_str(descriptor: &Descriptor, ref_str: &str) -> String {
     if let Some(const_name) = ref_str.strip_prefix("$.metadata.constants.") {
@@ -241,15 +249,36 @@ fn apply_si_prefix(value_str: &str) -> String {
     format!("{trimmed}{prefix}")
 }
 
-pub(crate) fn format_timestamp(timestamp: i64) -> Result<String, Error> {
-    let dt = time::OffsetDateTime::from_unix_timestamp(timestamp)
-        .map_err(|e| Error::Render(format!("invalid timestamp: {e}")))?;
+/// Seconds before and after 1970 that render as a date. This is the range of a
+/// JavaScript `Date`, which the Sourcify library uses.
+const MAX_DATE_SECONDS: u64 = 8_640_000_000_000;
 
-    let format = time::format_description::parse("[year]-[month]-[day] [hour]:[minute]:[second]Z")
-        .map_err(|e| Error::Render(format!("format error: {e}")))?;
+/// The Gregorian calendar repeats every 400 years (146,097 days).
+const SECONDS_IN_400_YEARS: i64 = 146_097 * 86_400;
 
-    dt.format(&format)
-        .map_err(|e| Error::Render(format!("format error: {e}")))
+/// Format a Unix timestamp as `YYYY-MM-DD hh:mm:ssZ` in UTC. The year can have
+/// more than four digits. Returns `None` when the timestamp is outside the range
+/// of a date.
+pub(crate) fn format_timestamp(timestamp: i64) -> Option<String> {
+    if timestamp.unsigned_abs() > MAX_DATE_SECONDS {
+        return None;
+    }
+    // `time` stops at the year 9999, but some callers pass a deadline in
+    // milliseconds (year 58775). Read the date in the 400 years after 1970, then
+    // put the other years back.
+    let seconds = timestamp.rem_euclid(SECONDS_IN_400_YEARS);
+    let dt = time::OffsetDateTime::from_unix_timestamp(seconds).ok()?;
+    let year = i64::from(dt.year()) + 400 * timestamp.div_euclid(SECONDS_IN_400_YEARS);
+    let sign = if year < 0 { "-" } else { "" };
+    Some(format!(
+        "{sign}{:04}-{:02}-{:02} {:02}:{:02}:{:02}Z",
+        year.abs(),
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    ))
 }
 
 pub(crate) async fn format_blockheight_timestamp(
@@ -266,9 +295,14 @@ pub(crate) async fn format_blockheight_timestamp(
                 block_number, chain_id
             ))
         })?;
-    let timestamp = i64::try_from(timestamp)
-        .map_err(|_| Error::Render(format!("timestamp {} does not fit into i64", timestamp)))?;
-    format_timestamp(timestamp)
+    i64::try_from(timestamp)
+        .ok()
+        .and_then(format_timestamp)
+        .ok_or_else(|| {
+            Error::Render(format!(
+                "timestamp {timestamp} of block {block_number} is outside the range of a date"
+            ))
+        })
 }
 
 pub(crate) fn is_excluded_path(excluded: &[String], path: &str) -> bool {
@@ -601,6 +635,24 @@ mod tests {
             s.ends_with('Z') && !s.contains("UTC"),
             "expected RFC-3339 Z suffix, got {s:?}"
         );
+    }
+
+    #[test]
+    fn test_format_timestamp_past_year_9999() {
+        // Expected values from `new Date(seconds * 1000)` in JavaScript
+        for (timestamp, expected) in [
+            (-1, "1969-12-31 23:59:59Z"),
+            (253_402_300_799, "9999-12-31 23:59:59Z"),
+            (253_402_300_800, "10000-01-01 00:00:00Z"),
+            (1_792_605_398_579, "58775-05-28 16:02:59Z"),
+            (8_640_000_000_000, "275760-09-13 00:00:00Z"),
+            (-8_640_000_000_000, "-271821-04-20 00:00:00Z"),
+        ] {
+            assert_eq!(format_timestamp(timestamp).as_deref(), Some(expected));
+        }
+        for timestamp in [8_640_000_000_001, -8_640_000_000_001, i64::MAX, i64::MIN] {
+            assert_eq!(format_timestamp(timestamp), None);
+        }
     }
 
     #[test]

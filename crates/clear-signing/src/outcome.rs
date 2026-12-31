@@ -31,6 +31,7 @@ pub(crate) enum RenderDiagnosticKind {
     NestedCalldataInvalidType,
     InteroperableAddressNameFallback,
     DecryptionFailed,
+    TimestampOutOfRange,
     GenericRenderWarning,
 }
 
@@ -49,6 +50,7 @@ impl RenderDiagnosticKind {
             Self::NestedCalldataInvalidType => "nested_calldata_invalid_type",
             Self::InteroperableAddressNameFallback => "interoperable_address_name_fallback",
             Self::DecryptionFailed => "decryption_failed",
+            Self::TimestampOutOfRange => "timestamp_out_of_range",
             Self::GenericRenderWarning => "render_warning",
         }
     }
@@ -279,6 +281,10 @@ mod tests {
             (
                 RenderDiagnosticKind::InteroperableAddressNameFallback,
                 "interoperable_address_name_fallback",
+            ),
+            (
+                RenderDiagnosticKind::TimestampOutOfRange,
+                "timestamp_out_of_range",
             ),
         ];
 

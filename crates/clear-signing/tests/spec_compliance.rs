@@ -837,11 +837,126 @@ async fn test_date_blockheight_encoding_errors_without_provider_timestamp() {
         from: None,
         implementation_address: None,
     };
-    let err = format_calldata(&descriptors, &tx, &BlockTimestampProvider(None))
+    for (timestamp, expected) in [
+        (None, "approximate timestamp"),
+        (Some(8_640_000_000_001), "outside the range of a date"),
+    ] {
+        let err = format_calldata(&descriptors, &tx, &BlockTimestampProvider(timestamp))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+/// A `date` past the year 9999 renders as a date: some callers pass a deadline in
+/// milliseconds. A timestamp outside the range of a date (`type(uint256).max`,
+/// "no deadline") renders raw with a diagnostic, and the other fields still
+/// render. Calldata and EIP-712 agree.
+#[tokio::test]
+async fn test_date_past_year_9999_and_out_of_range_parity() {
+    let max = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    let max_hex = format!("0x{}", "f".repeat(64));
+    let display = |key: &str| {
+        serde_json::json!({ "definitions": {}, "formats": { key: {
+            "intent": "Send",
+            "interpolatedIntent": "Send before {deadline}",
+            "fields": [
+                { "path": "amount", "label": "Amount", "format": "raw" },
+                { "path": "deadline", "label": "Deadline", "format": "date", "params": { "encoding": "timestamp" } }
+            ]
+        } } })
+    };
+    let metadata = serde_json::json!({ "owner": "test", "enums": {}, "constants": {}, "maps": {} });
+    let deployments = serde_json::json!([{ "chainId": 1, "address": "0xabc" }]);
+
+    for (word, deadline, expected, codes) in [
+        (
+            uint_word(1_792_605_398_579),
+            "1792605398579",
+            "58775-05-28 16:02:59Z",
+            vec![],
+        ),
+        ([0xFF; 32], max, max, vec!["timestamp_out_of_range"]),
+        ([0xFF; 32], &max_hex, max, vec!["timestamp_out_of_range"]),
+    ] {
+        let calldata_descriptor = Descriptor::from_json(
+            &serde_json::json!({
+                "context": { "contract": { "deployments": deployments } },
+                "metadata": metadata,
+                "display": display("send(uint256 amount,uint256 deadline)")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let calldata = build_calldata("send(uint256,uint256)", &[uint_word(5), word]);
+        let tx = TransactionContext {
+            chain_id: 1,
+            to: "0xabc",
+            calldata: &calldata,
+            value: None,
+            from: None,
+            implementation_address: None,
+        };
+        let calldata_result = format_calldata(
+            &wrap_rd(calldata_descriptor, 1, "0xabc"),
+            &tx,
+            &EmptyDataProvider,
+        )
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("approximate timestamp"));
+        .unwrap();
+
+        let typed_descriptor = Descriptor::from_json(
+            &serde_json::json!({
+                "context": { "eip712": { "deployments": deployments } },
+                "metadata": metadata,
+                "display": display("Send(uint256 amount,uint256 deadline)")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let typed_data: TypedData = serde_json::from_value(serde_json::json!({
+            "types": {
+                "EIP712Domain": [],
+                "Send": [
+                    { "name": "amount", "type": "uint256" },
+                    { "name": "deadline", "type": "uint256" }
+                ]
+            },
+            "primaryType": "Send",
+            "domain": { "chainId": 1, "verifyingContract": "0xabc" },
+            "message": { "amount": "5", "deadline": deadline }
+        }))
+        .unwrap();
+        let typed_result = format_typed_data(
+            &wrap_rd(typed_descriptor, 1, "0xabc"),
+            &typed_data,
+            &EmptyDataProvider,
+        )
+        .await
+        .unwrap();
+
+        for result in [&calldata_result, &typed_result] {
+            assert_eq!(
+                semantic_item_snapshot(&result.entries),
+                vec![
+                    ("Amount".to_string(), "5".to_string()),
+                    ("Deadline".to_string(), expected.to_string())
+                ]
+            );
+            assert_eq!(
+                result.interpolated_intent,
+                Some(format!("Send before {expected}"))
+            );
+            let found: Vec<&str> = result
+                .diagnostics()
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect();
+            assert_eq!(found, codes);
+        }
+        assert_semantic_parity(&calldata_result, &typed_result);
+    }
 }
 
 // ─── #11: domainSeparator parsing ───
