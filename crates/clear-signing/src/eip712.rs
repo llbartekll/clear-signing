@@ -2021,11 +2021,23 @@ async fn format_typed_value(
         FieldFormat::TokenTicker => {
             let addr =
                 coerce_typed_address_string(val).unwrap_or_else(|| json_value_to_string(val));
+            // Fallback for an unknown token: a 20-byte address is EIP-55
+            // checksummed (parity with the calldata tokenTicker fallback).
+            let fallback = match val {
+                serde_json::Value::String(s)
+                    if s.len() == 42
+                        && (s.starts_with("0x") || s.starts_with("0X"))
+                        && s[2..].chars().all(|c| c.is_ascii_hexdigit()) =>
+                {
+                    checksum_address_string(s)
+                }
+                _ => addr.clone(),
+            };
             let Some(lookup_chain) = resolve_typed_chain_id(params, container, message)? else {
                 warnings.push(unknown_token_chain_warning(
                     RenderDiagnosticKind::TokenTickerNotFound,
                 ));
-                return Ok(addr);
+                return Ok(fallback);
             };
             if let Some(meta) = data_provider.resolve_token(lookup_chain, &addr).await {
                 Ok(meta.symbol)
@@ -2034,7 +2046,7 @@ async fn format_typed_value(
                     RenderDiagnosticKind::TokenTickerNotFound,
                     "token ticker not found",
                 ));
-                Ok(addr)
+                Ok(fallback)
             }
         }
         FieldFormat::ChainId => {

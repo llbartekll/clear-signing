@@ -2359,7 +2359,7 @@ async fn format_token_ticker(
         warnings.push(unknown_token_chain_warning(
             RenderDiagnosticKind::TokenTickerNotFound,
         ));
-        return Ok(format_raw(val));
+        return Ok(format_unknown_token(val));
     };
 
     if let Some(addr_hex) = address_string_from_argument_value(val) {
@@ -2376,7 +2376,21 @@ async fn format_token_ticker(
         RenderDiagnosticKind::TokenTickerNotFound,
         "token ticker not found",
     ));
-    Ok(format_raw(val))
+    Ok(format_unknown_token(val))
+}
+
+/// Fallback for a `tokenTicker` whose token is unknown. An address, also one
+/// taken as a 20-byte slice (`tokenOut.[-20:]`), is EIP-55 checksummed like
+/// `addressName`. Any other value, such as a `bytes32` non-EVM token, stays raw.
+fn format_unknown_token(val: &ArgumentValue) -> String {
+    match val {
+        ArgumentValue::Bytes(b) | ArgumentValue::FixedBytes(b) if b.len() == 20 => {
+            address_bytes_from_raw_bytes(b)
+                .map(|addr| eip55_checksum(&addr))
+                .unwrap_or_else(|| format_raw(val))
+        }
+        _ => format_raw(val),
+    }
 }
 
 fn format_chain_id(val: &ArgumentValue) -> Result<String, Error> {
